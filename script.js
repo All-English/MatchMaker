@@ -199,8 +199,10 @@ let isDraggingEnabled = false
 let keepTurnOnMatch = true
 let firstSelected = null
 let currentTurnCardClicked = false
+let currentTurnMatchStreak = 0
 let playingTurnAudio = null
 let playingKeepGoingAudio = null
+let pendingWinnerAnnouncementTimeout = null
 let isNarratorEnabled = true
 const savedNarratorEnabled = localStorage.getItem("elevenlabs_narrator_enabled")
 if (savedNarratorEnabled !== null) {
@@ -1832,6 +1834,11 @@ function resetGame() {
   players.forEach((player) => (player.score = 0))
   currentPlayerIndex = 0
   currentTurnCardClicked = false
+  currentTurnMatchStreak = 0
+  if (pendingWinnerAnnouncementTimeout) {
+    clearTimeout(pendingWinnerAnnouncementTimeout)
+    pendingWinnerAnnouncementTimeout = null
+  }
   updatePlayerScores()
   updateScore()
   createCards()
@@ -1959,10 +1966,14 @@ function stopAllTurnVoices() {
     } catch (e) {}
     playingKeepGoingAudio = null
   }
-  if (typeof window !== "undefined" && window.speechSynthesis) {
-    try {
-      window.speechSynthesis.cancel()
-    } catch (e) {}
+  if (typeof window !== "undefined") {
+    window.SharedClassSync?.stopWinnerAudio?.()
+    window.SharedClassSync?.stopFeedbackAudio?.()
+    if (window.speechSynthesis) {
+      try {
+        window.speechSynthesis.cancel()
+      } catch (e) {}
+    }
   }
 }
 
@@ -2293,24 +2304,57 @@ const keepGoingAudioFiles = voiceList.flatMap((voiceId) => [
   `audio/keep_going/${voiceId}_v3.mp3`
 ])
 
-const unavailableKeepGoingFiles = new Set()
-let remainingKeepGoingPool = []
-let nextKeepGoingAudio = null
+const streak1AudioFiles = voiceList.map((voiceId) => `audio/streaks/${voiceId}_streak1.mp3`)
+const streak2AudioFiles = voiceList.map((voiceId) => `audio/streaks/${voiceId}_streak2.mp3`)
+const streak3AudioFiles = voiceList.map((voiceId) => `audio/streaks/${voiceId}_streak3.mp3`)
+const streak4AudioFiles = voiceList.map((voiceId) => `audio/streaks/${voiceId}_streak4.mp3`)
 
-function getNextKeepGoingAudioPath() {
-  const availableFiles = keepGoingAudioFiles.filter((path) => !unavailableKeepGoingFiles.has(path))
-  if (availableFiles.length === 0) return null
-
-  if (remainingKeepGoingPool.length === 0) {
-    remainingKeepGoingPool = [...availableFiles]
-  }
-  const randomIndex = Math.floor(Math.random() * remainingKeepGoingPool.length)
-  return remainingKeepGoingPool.splice(randomIndex, 1)[0]
+const KEEP_GOING_POOLS = {
+  1: [...keepGoingAudioFiles, ...streak1AudioFiles],
+  2: [...streak2AudioFiles, ...streak3AudioFiles],
+  3: [...streak3AudioFiles, ...streak4AudioFiles]
 }
 
-function precacheNextKeepGoingAudio() {
-  if (nextKeepGoingAudio) return
-  const audioPath = getNextKeepGoingAudioPath()
+const unavailableKeepGoingFiles = new Set()
+const remainingKeepGoingByTier = new Map([
+  [1, []],
+  [2, []],
+  [3, []]
+])
+const nextKeepGoingByTier = new Map()
+
+function getKeepGoingTier(streakCount = 1) {
+  if (streakCount >= 3) return 3
+  if (streakCount === 2) return 2
+  return 1
+}
+
+function getNextKeepGoingAudioPath(tier = 1) {
+  const localPool = KEEP_GOING_POOLS[tier] || KEEP_GOING_POOLS[1]
+  let sharedPool = []
+  if (typeof window !== "undefined" && window.SharedClassSync?.getFeedbackAudioUrls) {
+    if (tier === 2) {
+      sharedPool = window.SharedClassSync.getFeedbackAudioUrls("streak", ["two_in_a_row", "on_a_roll"])
+    } else if (tier === 3) {
+      sharedPool = window.SharedClassSync.getFeedbackAudioUrls("streak", ["three_in_a_row", "unstoppable", "what_a_streak", "on_fire"])
+    }
+  }
+  const sourcePool = [...localPool, ...sharedPool]
+  const availableFiles = sourcePool.filter((path) => !unavailableKeepGoingFiles.has(path))
+  if (availableFiles.length === 0) return null
+
+  let remaining = remainingKeepGoingByTier.get(tier) || []
+  if (remaining.length === 0) {
+    remaining = [...availableFiles]
+    remainingKeepGoingByTier.set(tier, remaining)
+  }
+  const randomIndex = Math.floor(Math.random() * remaining.length)
+  return remaining.splice(randomIndex, 1)[0]
+}
+
+function precacheNextKeepGoingAudio(tier = 1) {
+  if (nextKeepGoingByTier.has(tier)) return
+  const audioPath = getNextKeepGoingAudioPath(tier)
   if (!audioPath) return
 
   const audio = new Audio(audioPath)
@@ -2321,34 +2365,49 @@ function precacheNextKeepGoingAudio() {
     () => {
       console.warn(`Keep-going audio unavailable (${audioPath}). Removing from pool.`)
       unavailableKeepGoingFiles.add(audioPath)
-      remainingKeepGoingPool = remainingKeepGoingPool.filter((p) => p !== audioPath)
-      if (nextKeepGoingAudio === audio) {
-        nextKeepGoingAudio = null
-        precacheNextKeepGoingAudio()
+      const remaining = (remainingKeepGoingByTier.get(tier) || []).filter((p) => p !== audioPath)
+      remainingKeepGoingByTier.set(tier, remaining)
+      if (nextKeepGoingByTier.get(tier) === audio) {
+        nextKeepGoingByTier.delete(tier)
+        precacheNextKeepGoingAudio(tier)
       }
     },
     { once: true }
   )
 
   audio.load()
-  nextKeepGoingAudio = audio
+  nextKeepGoingByTier.set(tier, audio)
 }
 
-async function playKeepGoingAnnouncement() {
+async function playKeepGoingAnnouncement(streakCount = 1) {
   if (!isNarratorEnabled) return
 
   // If a card was clicked before the announcement starts, skip it
   if (currentTurnCardClicked) return
 
-  if (!nextKeepGoingAudio) {
-    precacheNextKeepGoingAudio()
+  let tier = getKeepGoingTier(streakCount)
+  if (!nextKeepGoingByTier.has(tier)) {
+    precacheNextKeepGoingAudio(tier)
   }
 
-  const currentAudio = nextKeepGoingAudio
-  nextKeepGoingAudio = null
+  let currentAudio = nextKeepGoingByTier.get(tier) || null
+  nextKeepGoingByTier.delete(tier)
 
-  // Immediately pre-cache the next audio file for the upcoming match
-  precacheNextKeepGoingAudio()
+  // Fallback to tier 1 if higher tier files are unavailable
+  if (!currentAudio && tier > 1) {
+    tier = 1
+    if (!nextKeepGoingByTier.has(1)) {
+      precacheNextKeepGoingAudio(1)
+    }
+    currentAudio = nextKeepGoingByTier.get(1) || null
+    nextKeepGoingByTier.delete(1)
+  }
+
+  // Immediately pre-cache the next clip for this tier and warm the next tier
+  precacheNextKeepGoingAudio(tier)
+  if (tier < 3) {
+    precacheNextKeepGoingAudio(tier + 1)
+  }
 
   if (!currentAudio) return
 
@@ -2959,6 +3018,8 @@ gameBoard.addEventListener("click", async function (event) {
           const matchSoundPromise = playSound(matchSound)
           firstSelected = null
           matchedPairs += 1 // Increment the matched pair count
+          currentTurnMatchStreak += 1
+          const streakForAnnouncement = currentTurnMatchStreak
           if (players[currentPlayerIndex]) {
             updateStatsForMatch(players[currentPlayerIndex].name)
           }
@@ -2971,17 +3032,36 @@ gameBoard.addEventListener("click", async function (event) {
             playSound(completeSound)
             triggerConfetti()
             showCompletionModal(tries)
+            if (isNarratorEnabled && players && players.length > 0) {
+              const highestScore = Math.max(...players.map((p) => p.score || 0))
+              const winnerNames = players
+                .filter((p) => (p.score || 0) === highestScore)
+                .map((p) => p.name)
+              if (pendingWinnerAnnouncementTimeout) {
+                clearTimeout(pendingWinnerAnnouncementTimeout)
+              }
+              pendingWinnerAnnouncementTimeout = setTimeout(() => {
+                pendingWinnerAnnouncementTimeout = null
+                if (matchedPairs === numPairs && isNarratorEnabled) {
+                  window.SharedClassSync?.playWinnerAnnouncement?.(winnerNames, { enabled: true })
+                }
+              }, 900)
+            }
+          } else if (!keepTurnOnMatch) {
+            currentTurnMatchStreak = 0
+            nextPlayer = true
+            changePlayerPromise = matchSoundPromise.then(() => {
+              if (!isNarratorEnabled || currentTurnCardClicked) return false
+              return window.SharedClassSync?.playFeedbackAudio?.("praise", { enabled: true })
+            })
           } else {
-            // Play ElevenLabs "Keep going!" after match sound finishes
+            // Play ElevenLabs streak / "Keep going!" callout after match sound finishes
             matchSoundPromise.then(() => {
-              playKeepGoingAnnouncement()
+              playKeepGoingAnnouncement(streakForAnnouncement)
             })
           }
-
-          if (!keepTurnOnMatch) {
-            nextPlayer = true
-          }
         } else {
+          currentTurnMatchStreak = 0
           // Reset the sound to the beginning, so it plays if a match is tried quickly
           wrongSound.currentTime = 0
           const wrongSoundPromise = playSound(wrongSound)
@@ -2993,16 +3073,25 @@ gameBoard.addEventListener("click", async function (event) {
           firstSelected = null
 
           nextPlayer = true
-          changePlayerPromise = wrongSoundPromise
+          const shouldPlayTryAgain = isNarratorEnabled && players.length > 0 && Math.random() < 0.45
+          changePlayerPromise = shouldPlayTryAgain
+            ? wrongSoundPromise.then(() => {
+                if (currentTurnCardClicked) return false
+                return window.SharedClassSync?.playFeedbackAudio?.("try_again", { enabled: true })
+              })
+            : wrongSoundPromise
         }
         // change to next player
         if (nextPlayer && players.length > 0) {
+          currentTurnMatchStreak = 0
           const prevIndex = currentPlayerIndex
           currentPlayerIndex = (currentPlayerIndex + 1) % players.length
           if (currentPlayerIndex !== prevIndex) {
             currentTurnCardClicked = false
             changePlayerPromise.then(() => {
-              announceCurrentPlayerTurn()
+              if (!currentTurnCardClicked) {
+                announceCurrentPlayerTurn()
+              }
             })
           }
         }
