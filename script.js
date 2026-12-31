@@ -1977,6 +1977,17 @@ function stopAllTurnVoices() {
   }
 }
 
+function getPlayerTurnAudioEntries(playerName) {
+  if (typeof window !== "undefined" && window.SharedClassSync?.getPlayerTurnAudioEntries) {
+    return window.SharedClassSync.getPlayerTurnAudioEntries(playerName);
+  }
+  return getPlayerTurnAudioUrls(playerName).map((url) => ({
+    url,
+    voiceId: null,
+    voiceName: null
+  }));
+}
+
 function getPlayerTurnAudioUrls(playerName) {
   if (typeof window !== "undefined" && window.SharedClassSync?.getPlayerTurnAudioUrls) {
     return window.SharedClassSync.getPlayerTurnAudioUrls(playerName);
@@ -1991,6 +2002,45 @@ function getPlayerTurnAudioUrls(playerName) {
     `https://all-english-media.allenglish.link/audio/players/${clean}_v5.mp3`,
     `https://all-english-media.allenglish.link/audio/players/${clean}_v6.mp3`
   ];
+}
+
+function ensurePlayerPreloadedTurnAudios(player) {
+  if (!player) return []
+  const entries = getPlayerTurnAudioEntries(player.name)
+  const existingMeta = Array.isArray(player.preloadedTurnAudioMeta) ? player.preloadedTurnAudioMeta : null
+  const existingAudios = Array.isArray(player.preloadedTurnAudios) ? player.preloadedTurnAudios : null
+  const isUpToDate = Boolean(
+    existingMeta &&
+    existingAudios &&
+    existingMeta.length === entries.length &&
+    existingAudios.length === entries.length &&
+    entries.every(
+      (entry, idx) =>
+        existingMeta[idx]?.url === entry.url &&
+        (existingMeta[idx]?.voiceId || null) === (entry.voiceId || null)
+    )
+  )
+  if (!isUpToDate) {
+    const nextAudios = []
+    const nextMeta = []
+    entries.forEach((entry) => {
+      try {
+        const audio = getOrCreatePreloadedAudio(entry.url)
+        if (audio) {
+          nextAudios.push(audio)
+          nextMeta.push({
+            audio,
+            url: entry.url,
+            voiceId: entry.voiceId || null,
+            voiceName: entry.voiceName || null
+          })
+        }
+      } catch (e) {}
+    })
+    player.preloadedTurnAudios = nextAudios
+    player.preloadedTurnAudioMeta = nextMeta
+  }
+  return player.preloadedTurnAudioMeta || []
 }
 
 const dynamicPlayerTurnCache = new Map()
@@ -2019,22 +2069,27 @@ function getTurnCycleEntry(historyMap, playerName) {
   return historyMap.get(key)
 }
 
-/** Pick an unplayed entry for a player, resetting only after all entries are exhausted. */
-function pickUnexhaustedEntry(historyMap, playerName, items, getKey, excludeKeys = null) {
+/** Select an unplayed entry for a player, optionally clearing played history once exhausted. */
+function selectUnexhaustedEntry(historyMap, playerName, items, getKey, excludeKeys = null, mutate = true) {
   if (!Array.isArray(items) || items.length === 0) return null
   const indexed = items
     .map((item, idx) => ({ item, key: String(getKey(item, idx)) }))
     .filter(({ item, key }) => Boolean(item) && (!excludeKeys || !excludeKeys.has(key)))
   if (indexed.length === 0) return null
 
-  const entry = getTurnCycleEntry(historyMap, playerName)
+  const playerKey = String(playerName || "").trim().toLowerCase()
+  const entry = mutate
+    ? getTurnCycleEntry(historyMap, playerName)
+    : (playerKey ? historyMap.get(playerKey) || null : null)
   if (!entry) {
     return indexed[Math.floor(Math.random() * indexed.length)]
   }
 
   let candidates = indexed.filter(({ key }) => !entry.playedKeys.has(key))
   if (candidates.length === 0) {
-    entry.playedKeys.clear()
+    if (mutate) {
+      entry.playedKeys.clear()
+    }
     candidates = indexed.filter(({ key }) => key !== entry.lastKey)
     if (candidates.length === 0) {
       candidates = indexed
@@ -2042,6 +2097,16 @@ function pickUnexhaustedEntry(historyMap, playerName, items, getKey, excludeKeys
   }
 
   return candidates[Math.floor(Math.random() * candidates.length)]
+}
+
+/** Pick an unplayed entry for a player, resetting only after all entries are exhausted. */
+function pickUnexhaustedEntry(historyMap, playerName, items, getKey, excludeKeys = null) {
+  return selectUnexhaustedEntry(historyMap, playerName, items, getKey, excludeKeys, true)
+}
+
+/** Preview an unplayed entry for a player without mutating played history. */
+function peekUnexhaustedEntry(historyMap, playerName, items, getKey, excludeKeys = null) {
+  return selectUnexhaustedEntry(historyMap, playerName, items, getKey, excludeKeys, false)
 }
 
 function getDynamicTurnEntry(playerName) {
@@ -2089,15 +2154,93 @@ async function generateNextDynamicTurnAudio(playerName, preferredVoiceId = null)
   return entry.pendingPromise
 }
 
-function pickDynamicTurnAudio(playerName) {
+function pickMatchedVoiceForTurnHandoff(nextPlayer, feedbackCategory) {
+  if (!nextPlayer || !feedbackCategory) return null
+  const feedbackEntries = window.SharedClassSync?.getFeedbackAudioEntries?.(feedbackCategory) || []
+  const feedbackVoiceIds = new Set(feedbackEntries.map((e) => e.voiceId).filter(Boolean))
+  if (feedbackVoiceIds.size === 0) return null
+
+  const metaList = ensurePlayerPreloadedTurnAudios(nextPlayer)
+  if (metaList.length > 0) {
+    const compatible = metaList.filter((item) => item.voiceId && feedbackVoiceIds.has(item.voiceId))
+    if (compatible.length > 0) {
+      const picked = peekUnexhaustedEntry(
+        preloadedTurnHistory,
+        nextPlayer.name,
+        compatible,
+        (item, idx) => item.audio?.src || item.url || idx
+      )
+      return picked?.item?.voiceId || null
+    }
+    return null
+  }
+
+  const dynamicEntry = getDynamicTurnEntry(nextPlayer.name)
+  const apiKey = localStorage.getItem("elevenlabs_api_key")
+  const hasUnplayedDynamic = Boolean(
+    dynamicEntry && dynamicEntry.audios.some((_, i) => !dynamicEntry.playedIndices.has(i))
+  )
+
+  if (apiKey && dynamicEntry && !hasUnplayedDynamic) {
+    const spec = window.SharedClassSync?.getNextDynamicTurnSpec?.(
+      nextPlayer.name,
+      dynamicEntry.usedVoiceIds,
+      dynamicEntry.audios.length,
+      nextPlayer.voiceId
+    )
+    if (spec?.voiceId && feedbackVoiceIds.has(spec.voiceId)) {
+      return spec.voiceId
+    }
+  }
+
+  if (dynamicEntry && dynamicEntry.audios.length > 0) {
+    let matchingIndices = dynamicEntry.audios
+      .map((_, i) => i)
+      .filter((i) => !dynamicEntry.playedIndices.has(i) && feedbackVoiceIds.has(dynamicEntry.usedVoiceIds[i]))
+    if (matchingIndices.length === 0) {
+      matchingIndices = dynamicEntry.audios
+        .map((_, i) => i)
+        .filter((i) => feedbackVoiceIds.has(dynamicEntry.usedVoiceIds[i]) && i !== dynamicEntry.lastPlayedIndex)
+      if (matchingIndices.length === 0) {
+        matchingIndices = dynamicEntry.audios
+          .map((_, i) => i)
+          .filter((i) => feedbackVoiceIds.has(dynamicEntry.usedVoiceIds[i]))
+      }
+    }
+    if (matchingIndices.length > 0) {
+      const chosenIdx = matchingIndices[Math.floor(Math.random() * matchingIndices.length)]
+      return dynamicEntry.usedVoiceIds[chosenIdx] || null
+    }
+  }
+
+  return null
+}
+
+function pickDynamicTurnAudio(playerName, preferredVoiceId = null) {
   const entry = getDynamicTurnEntry(playerName)
   if (!entry || entry.audios.length === 0) return null
-  let candidates = entry.audios.map((_, i) => i).filter((i) => !entry.playedIndices.has(i))
-  if (candidates.length === 0) {
-    entry.playedIndices.clear()
-    candidates = entry.audios.map((_, i) => i).filter((i) => i !== entry.lastPlayedIndex)
-    if (candidates.length === 0) candidates = [0]
+
+  let candidates = []
+  if (preferredVoiceId) {
+    candidates = entry.audios
+      .map((_, i) => i)
+      .filter((i) => !entry.playedIndices.has(i) && entry.usedVoiceIds[i] === preferredVoiceId)
+    if (candidates.length === 0) {
+      candidates = entry.audios
+        .map((_, i) => i)
+        .filter((i) => entry.usedVoiceIds[i] === preferredVoiceId)
+    }
   }
+
+  if (candidates.length === 0) {
+    candidates = entry.audios.map((_, i) => i).filter((i) => !entry.playedIndices.has(i))
+    if (candidates.length === 0) {
+      entry.playedIndices.clear()
+      candidates = entry.audios.map((_, i) => i).filter((i) => i !== entry.lastPlayedIndex)
+      if (candidates.length === 0) candidates = [0]
+    }
+  }
+
   const chosenIdx = candidates[Math.floor(Math.random() * candidates.length)]
   entry.playedIndices.add(chosenIdx)
   entry.lastPlayedIndex = chosenIdx
@@ -2117,7 +2260,7 @@ function clearDynamicTurnCache() {
   dynamicPlayerTurnCache.clear()
 }
 
-const announceCurrentPlayerTurn = async (isAutomatic = true) => {
+const announceCurrentPlayerTurn = async (isAutomatic = true, options = {}) => {
   if (isAutomatic && !isNarratorEnabled) return
   if (players.length === 0) return
 
@@ -2125,6 +2268,7 @@ const announceCurrentPlayerTurn = async (isAutomatic = true) => {
   if (!activePlayer) return
 
   const targetPlayerIndex = currentPlayerIndex
+  const preferredVoiceId = options?.preferredVoiceId || null
 
   // If automatic and player clicked a card before the announcement is made, skip it
   if (isAutomatic && currentTurnCardClicked) return
@@ -2137,33 +2281,30 @@ const announceCurrentPlayerTurn = async (isAutomatic = true) => {
     (isAutomatic && (currentTurnCardClicked || currentPlayerIndex !== targetPlayerIndex))
 
   // 1. Try pre-recorded CDN audio variation (exhaust all variations before repeating)
-  if (!activePlayer.preloadedTurnAudios) {
-    activePlayer.preloadedTurnAudios = []
-    const urls = getPlayerTurnAudioUrls(activePlayer.name)
-    urls.forEach((url) => {
-      try {
-        const a = getOrCreatePreloadedAudio(url)
-        if (a) activePlayer.preloadedTurnAudios.push(a)
-      } catch (e) {}
-    })
-  }
+  const turnAudioMeta = ensurePlayerPreloadedTurnAudios(activePlayer)
 
-  if (activePlayer.preloadedTurnAudios && activePlayer.preloadedTurnAudios.length > 0) {
+  if (turnAudioMeta.length > 0) {
     const failedKeys = new Set()
     const historyEntry = getTurnCycleEntry(preloadedTurnHistory, activePlayer.name)
 
-    while (failedKeys.size < activePlayer.preloadedTurnAudios.length) {
+    while (failedKeys.size < turnAudioMeta.length) {
+      const preferredPool = preferredVoiceId
+        ? turnAudioMeta.filter(
+            (m, idx) => m.voiceId === preferredVoiceId && !failedKeys.has(String(m.audio?.src || m.url || idx))
+          )
+        : []
+      const pool = preferredPool.length > 0 ? preferredPool : turnAudioMeta
       const picked = pickUnexhaustedEntry(
         preloadedTurnHistory,
         activePlayer.name,
-        activePlayer.preloadedTurnAudios,
-        (audio, idx) => audio?.src || idx,
+        pool,
+        (m, idx) => m.audio?.src || m.url || idx,
         failedKeys
       )
-      if (!picked?.item) break
+      if (!picked?.item?.audio) break
       if (shouldAbortTurnAnnouncement()) return
 
-      const candidateAudio = picked.item
+      const candidateAudio = picked.item.audio
       const candidateKey = picked.key
       const hadPlayedKey = historyEntry ? historyEntry.playedKeys.has(candidateKey) : false
       const prevLastKey = historyEntry ? historyEntry.lastKey : null
@@ -2219,7 +2360,7 @@ const announceCurrentPlayerTurn = async (isAutomatic = true) => {
     }
   }
 
-  const cachedDynamic = pickDynamicTurnAudio(activePlayer.name)
+  const cachedDynamic = pickDynamicTurnAudio(activePlayer.name, preferredVoiceId)
   if (cachedDynamic) {
     if (shouldAbortTurnAnnouncement()) return
     cachedDynamic.currentTime = 0
@@ -2273,16 +2414,7 @@ async function precachePlayerTurnAudios() {
 
   // 1. Preload pre-recorded CDN audio variations for all players
   for (const player of players) {
-    const urls = getPlayerTurnAudioUrls(player.name)
-    if (!player.preloadedTurnAudios || player.preloadedTurnAudios.length !== urls.length) {
-      player.preloadedTurnAudios = []
-      urls.forEach((url) => {
-        try {
-          const a = getOrCreatePreloadedAudio(url)
-          if (a) player.preloadedTurnAudios.push(a)
-        } catch (e) {}
-      })
-    }
+    ensurePlayerPreloadedTurnAudios(player)
   }
 
   // 2. Fallback: Lazy-seed variation #1 via ElevenLabs only for players without pre-recorded CDN audio
@@ -3012,6 +3144,29 @@ gameBoard.addEventListener("click", async function (event) {
         updateScore()
         let nextPlayer = false
         let changePlayerPromise = Promise.resolve()
+        let matchedHandoffVoiceId = null
+        const upcomingPlayerIndex = players.length > 0 ? (currentPlayerIndex + 1) % players.length : -1
+        const upcomingPlayer =
+          upcomingPlayerIndex !== -1 && upcomingPlayerIndex !== currentPlayerIndex
+            ? players[upcomingPlayerIndex]
+            : null
+
+        const playHandoffFeedback = async (category) => {
+          if (!isNarratorEnabled || currentTurnCardClicked) return false
+          await Promise.all([
+            window.SharedClassSync?.loadPlayerAudioManifest?.().catch(() => {}),
+            window.SharedClassSync?.loadFeedbackAudioManifest?.().catch(() => {})
+          ])
+          if (!isNarratorEnabled || currentTurnCardClicked) return false
+          if (upcomingPlayer && currentPlayerIndex !== upcomingPlayerIndex) return false
+          matchedHandoffVoiceId = upcomingPlayer
+            ? pickMatchedVoiceForTurnHandoff(upcomingPlayer, category)
+            : null
+          return window.SharedClassSync?.playFeedbackAudio?.(category, {
+            enabled: true,
+            voiceId: matchedHandoffVoiceId
+          })
+        }
 
         if (isMatch(firstSelected, clicked)) {
           // Play match sound
@@ -3050,10 +3205,7 @@ gameBoard.addEventListener("click", async function (event) {
           } else if (!keepTurnOnMatch) {
             currentTurnMatchStreak = 0
             nextPlayer = true
-            changePlayerPromise = matchSoundPromise.then(() => {
-              if (!isNarratorEnabled || currentTurnCardClicked) return false
-              return window.SharedClassSync?.playFeedbackAudio?.("praise", { enabled: true })
-            })
+            changePlayerPromise = matchSoundPromise.then(() => playHandoffFeedback("praise"))
           } else {
             // Play ElevenLabs streak / "Keep going!" callout after match sound finishes
             matchSoundPromise.then(() => {
@@ -3073,12 +3225,9 @@ gameBoard.addEventListener("click", async function (event) {
           firstSelected = null
 
           nextPlayer = true
-          const shouldPlayTryAgain = isNarratorEnabled && players.length > 0 && Math.random() < 0.45
+          const shouldPlayTryAgain = isNarratorEnabled && players.length > 0 && Math.random() < 0.25
           changePlayerPromise = shouldPlayTryAgain
-            ? wrongSoundPromise.then(() => {
-                if (currentTurnCardClicked) return false
-                return window.SharedClassSync?.playFeedbackAudio?.("try_again", { enabled: true })
-              })
+            ? wrongSoundPromise.then(() => playHandoffFeedback("try_again"))
             : wrongSoundPromise
         }
         // change to next player
@@ -3090,7 +3239,7 @@ gameBoard.addEventListener("click", async function (event) {
             currentTurnCardClicked = false
             changePlayerPromise.then(() => {
               if (!currentTurnCardClicked) {
-                announceCurrentPlayerTurn()
+                announceCurrentPlayerTurn(true, { preferredVoiceId: matchedHandoffVoiceId })
               }
             })
           }

@@ -1765,6 +1765,14 @@
     const args = { syncCode: cleanCode };
     if (cleanPin) args.pin = cleanPin;
 
+    const authRes = await convexMutation('sync:verifyWorkspaceAuth', args);
+    if (!authRes) {
+      return { ok: false, errorCode: 'NETWORK_ERROR', message: 'Could not reach Cloud Sync server.' };
+    }
+    if (!authRes.ok) {
+      return authRes;
+    }
+
     const res = await convexQuery('sync:getWorkspaceSnapshot', args);
     if (!res) {
       return { ok: false, errorCode: 'NETWORK_ERROR', message: 'Could not reach Cloud Sync server.' };
@@ -3582,7 +3590,7 @@
     return String(name || '').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_');
   }
 
-  function getPlayerTurnAudioUrls(playerName) {
+  function getPlayerTurnAudioEntries(playerName) {
     const slug = toPlayerSlug(playerName);
     if (!slug) return [];
     const base = getMediaBase().replace(/\/$/, '');
@@ -3592,23 +3600,24 @@
       const studentData = cachedPlayerAudioManifest.students[playerName] ||
         Object.values(cachedPlayerAudioManifest.students).find(s => s.slug === slug);
       if (studentData && Array.isArray(studentData.variations) && studentData.variations.length > 0) {
-        return studentData.variations.map(v => `${base}/audio/players/${v.file}`);
+        return studentData.variations.map(v => ({
+          url: `${base}/audio/players/${v.file}`,
+          voiceId: (v.voice && v.voice.id) || v.voiceId || null,
+          voiceName: (v.voice && v.voice.name) || null
+        }));
       }
       return [];
     }
 
-    return [
-      `${base}/audio/players/${slug}_v1.mp3`,
-      `${base}/audio/players/${slug}_v2.mp3`,
-      `${base}/audio/players/${slug}_v3.mp3`,
-      `${base}/audio/players/${slug}_v4.mp3`,
-      `${base}/audio/players/${slug}_v5.mp3`,
-      `${base}/audio/players/${slug}_v6.mp3`,
-      `${base}/audio/players/${slug}_v7.mp3`,
-      `${base}/audio/players/${slug}_v8.mp3`,
-      `${base}/audio/players/${slug}_v9.mp3`,
-      `${base}/audio/players/${slug}_v10.mp3`
-    ];
+    return Array.from({ length: 10 }, (_, i) => ({
+      url: `${base}/audio/players/${slug}_v${i + 1}.mp3`,
+      voiceId: null,
+      voiceName: null
+    }));
+  }
+
+  function getPlayerTurnAudioUrls(playerName) {
+    return getPlayerTurnAudioEntries(playerName).map(e => e.url);
   }
 
   const FEEDBACK_FALLBACK_SLUGS = {
@@ -3647,7 +3656,7 @@
     return Array.from({ length: 10 }, (_, i) => `${base}/audio/winners/tie_v${i + 1}.mp3`);
   }
 
-  function getFeedbackAudioUrls(category, phraseSlug = null) {
+  function getFeedbackAudioEntries(category, phraseSlug = null, voiceId = null) {
     const cleanCat = String(category || '').trim().toLowerCase();
     if (!cleanCat) return [];
     const base = getMediaBase().replace(/\/$/, '');
@@ -3655,30 +3664,58 @@
       ? null
       : new Set((Array.isArray(phraseSlug) ? phraseSlug : [phraseSlug]).map(s => String(s || '').trim().toLowerCase()).filter(Boolean));
 
+    let voiceFilter = null;
+    if (voiceId !== null && voiceId !== undefined) {
+      const rawVoices = voiceId instanceof Set
+        ? Array.from(voiceId)
+        : (Array.isArray(voiceId) ? voiceId : [voiceId]);
+      const cleanedVoices = rawVoices.map(v => String(v || '').trim()).filter(Boolean);
+      if (cleanedVoices.length > 0) {
+        voiceFilter = new Set(cleanedVoices);
+      }
+    }
+
     if (cachedFeedbackAudioManifest && cachedFeedbackAudioManifest.categories) {
       const catMap = cachedFeedbackAudioManifest.categories[cleanCat];
       if (!catMap) return [];
-      const urls = [];
+      const entries = [];
       for (const [slug, entry] of Object.entries(catMap)) {
         if (slugFilter && !slugFilter.has(slug.toLowerCase())) continue;
         for (const v of (entry.variations || [])) {
-          if (v && v.file) {
-            urls.push(`${base}/audio/feedback/${cleanCat}/${v.file}`);
-          }
+          if (!v || !v.file) continue;
+          const vId = (v.voice && v.voice.id) || v.voiceId || null;
+          if (voiceFilter && (!vId || !voiceFilter.has(vId))) continue;
+          entries.push({
+            url: `${base}/audio/feedback/${cleanCat}/${v.file}`,
+            voiceId: vId,
+            voiceName: (v.voice && v.voice.name) || null,
+            slug
+          });
         }
       }
-      return urls;
+      return entries;
     }
 
+    if (voiceFilter) return [];
+
     const fallbackSlugs = FEEDBACK_FALLBACK_SLUGS[cleanCat] || [];
-    const urls = [];
+    const entries = [];
     for (const slug of fallbackSlugs) {
       if (slugFilter && !slugFilter.has(slug)) continue;
       for (let v = 1; v <= 8; v++) {
-        urls.push(`${base}/audio/feedback/${cleanCat}/${slug}_v${v}.mp3`);
+        entries.push({
+          url: `${base}/audio/feedback/${cleanCat}/${slug}_v${v}.mp3`,
+          voiceId: null,
+          voiceName: null,
+          slug
+        });
       }
     }
-    return urls;
+    return entries;
+  }
+
+  function getFeedbackAudioUrls(category, phraseSlug = null, voiceId = null) {
+    return getFeedbackAudioEntries(category, phraseSlug, voiceId).map(e => e.url);
   }
 
   function getPirateWordAudioUrls(word) {
@@ -3844,17 +3881,32 @@
     return playManagedCandidates(poolKey, urls, 'winner', volume);
   }
 
-  async function playFeedbackAudio(category, { phraseSlug = null, enabled = true, volume = 0.9 } = {}) {
+  async function playFeedbackAudio(category, { phraseSlug = null, voiceId = null, enabled = true, volume = 0.9 } = {}) {
     if (!enabled || typeof Audio === 'undefined') return false;
     await loadFeedbackAudioManifest().catch(() => {});
 
-    const urls = getFeedbackAudioUrls(category, phraseSlug);
+    let usedVoiceId = voiceId || null;
+    let urls = usedVoiceId
+      ? getFeedbackAudioUrls(category, phraseSlug, usedVoiceId)
+      : getFeedbackAudioUrls(category, phraseSlug);
+
+    if (usedVoiceId && urls.length === 0) {
+      urls = getFeedbackAudioUrls(category, phraseSlug);
+      usedVoiceId = null;
+    }
     if (urls.length === 0) return false;
 
     const slugKey = Array.isArray(phraseSlug)
       ? phraseSlug.map(s => String(s || '').trim().toLowerCase()).sort().join(',')
       : (phraseSlug ? String(phraseSlug).trim().toLowerCase() : 'all');
-    const poolKey = `feedback:${String(category || '').trim().toLowerCase()}:${slugKey}`;
+    const voiceKey = usedVoiceId
+      ? (usedVoiceId instanceof Set
+          ? Array.from(usedVoiceId).map(v => String(v || '').trim()).filter(Boolean).sort().join(',')
+          : (Array.isArray(usedVoiceId)
+              ? usedVoiceId.map(v => String(v || '').trim()).filter(Boolean).sort().join(',')
+              : String(usedVoiceId).trim()))
+      : '';
+    const poolKey = `feedback:${String(category || '').trim().toLowerCase()}:${slugKey}${voiceKey ? `:voice:${voiceKey}` : ''}`;
 
     return playManagedCandidates(poolKey, urls, 'feedback', volume);
   }
@@ -4126,6 +4178,7 @@
     getNextDynamicTurnSpec,
     getRandomTurnPhrase,
     toPlayerSlug,
+    getPlayerTurnAudioEntries,
     getPlayerTurnAudioUrls,
     toWordSlug,
     getGeneratedWordAudioUrls,
@@ -4139,6 +4192,7 @@
     playWinnerAnnouncement,
     stopWinnerAudio,
     loadFeedbackAudioManifest,
+    getFeedbackAudioEntries,
     getFeedbackAudioUrls,
     playFeedbackAudio,
     stopFeedbackAudio,
